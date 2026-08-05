@@ -88,6 +88,7 @@ Arbitrary `acp:<target>` agents are opt-in and are not considered by `agent: aut
 The effective agent configuration must resolve to a runnable runner before a new validation gate starts.
 If an explicit agent is unavailable, `auto` finds no native agent or ACP alias, or no fallback-list entry is available, the gate fails before its first pipeline step rather than reporting a partial command-only validation as passed.
 `no-mistakes doctor` checks the global configuration, while every run repeats resolution after applying any trusted repository-level `agent` override.
+A repository-level `agent` override cannot reach a provider listed in [`denied_agents`](#denied_agents).
 
 You can also set an ordered fallback list:
 
@@ -100,6 +101,35 @@ After resolving `auto`, entries that resolve to the same ACP target are deduplic
 If no entry is available, the gate fails before its first pipeline step.
 If a pipeline invocation fails because that agent process cannot start or exits with an error, no-mistakes retries that invocation with the next available fallback.
 Structured findings and schema/output validation problems do not trigger fallback.
+
+### denied_agents
+
+Agent providers that must never run on this machine, whatever a repository asks for.
+
+|         |            |
+| ------- | ---------- |
+| Type    | `string[]` |
+| Default | unset      |
+
+```yaml
+denied_agents:
+  - codex
+```
+
+A repository's `.no-mistakes.yaml` can select the agent that validates it, and that selection normally wins over your global `agent` value.
+`denied_agents` is the boundary in the other direction: it is read **only** from this file, a repository can neither add an entry nor remove one, and a denied provider is refused before selection and before any agent process is created.
+
+The refusal names the denied agent and this setting, and the run fails rather than quietly using something else:
+
+- An explicit `agent: codex` is refused on policy grounds, not reported as a missing installation.
+- A denied entry in a fallback list is dropped; the run continues on the first allowed entry and records that a denied provider was requested. If every entry is denied, the run is refused.
+- `agent: auto` skips denied providers while probing, so it can never resolve to one.
+- Every spelling of the same provider is covered: denying `codex` also denies `acp:codex`, and denying a first-class ACP alias also denies its target.
+- A parked or crash-recovered run rebuilds its agent through the same path, so a deny added while it was parked refuses the resume instead of continuing on the denied provider - including a resumed agent session that provider had started.
+
+Use it when a provider must be quarantined on this machine - a suspended account, an incident, or a provider you have not approved - and you do not control the default branch of every repository the daemon validates.
+
+Entries name a provider (`codex`, `claude`, `acp:<target>`, ...). `auto` is rejected: it names no provider, so denying it would refuse every agent while reporting a confusing reason.
 
 ### acpx_path
 

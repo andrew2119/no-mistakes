@@ -8,9 +8,14 @@ import (
 	"fmt"
 	"os"
 	"testing"
+
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 )
 
 func TestMain(m *testing.M) {
+	// Hermetic FIRST: internal/update reads GITHUB_TOKEN/GH_TOKEN when it talks
+	// to the releases API, so its tests must never see a real one.
+	hermetic := testenv.MustHermetic()
 	root, err := os.MkdirTemp("", "nm-update-test-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create test NM_HOME: %v\n", err)
@@ -30,6 +35,7 @@ func TestMain(m *testing.M) {
 
 	_ = os.RemoveAll(root)
 	_ = os.RemoveAll(home)
+	hermetic()
 	os.Exit(code)
 }
 

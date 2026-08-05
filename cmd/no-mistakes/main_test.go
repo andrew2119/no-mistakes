@@ -9,9 +9,13 @@ import (
 	"testing"
 
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 )
 
 func TestMain(m *testing.M) {
+	// Hermetic FIRST: the isolated NM_HOME/HOME below is about app state, not
+	// credentials. internal/testenv owns the credential boundary.
+	hermetic := testenv.MustHermetic()
 	root, err := os.MkdirTemp("", "nm-main-test-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create test NM_HOME: %v\n", err)
@@ -32,6 +36,7 @@ func TestMain(m *testing.M) {
 
 	_ = os.RemoveAll(root)
 	_ = os.RemoveAll(home)
+	hermetic()
 	os.Exit(code)
 }
 

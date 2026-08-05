@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/agentpolicy"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -253,6 +254,13 @@ type Options struct {
 	// from config.Config; adapters without a verified suppression knob ignore it
 	// and are refused separately by EnsureGateNeutralized when the opt-out is on.
 	DisableProjectSettings bool
+	// Deny is the operator's agent quarantine (see internal/agentpolicy). It is
+	// the LAST gate before an adapter exists: config.ResolveAgent already
+	// refuses a denied provider during selection, and this second check makes
+	// the guarantee independent of that path, so a caller that skips resolution
+	// or passes a hard-coded name still cannot obtain the adapter - and
+	// therefore cannot create the process. The zero value denies nothing.
+	Deny agentpolicy.Deny
 }
 
 func finalizeTextResult(agentName, text string, schema json.RawMessage, usage TokenUsage) (*Result, error) {
@@ -791,6 +799,13 @@ func New(name types.AgentName, bin string, extraArgs []string) (Agent, error) {
 
 // NewWithOptions creates an agent by name with additional backend-specific options.
 func NewWithOptions(name types.AgentName, bin string, extraArgs []string, opts Options) (Agent, error) {
+	// Operator deny is checked before ANY adapter is constructed - and before
+	// the unknown-agent branch, so a denied provider this build does not
+	// recognize is still reported as the policy refusal it is. No adapter value
+	// means no subprocess and no ACP shim can follow from this call.
+	if err := opts.Deny.Check(name); err != nil {
+		return nil, err
+	}
 	if target, ok := types.ACPTargetFor(name); ok {
 		rawCommand := types.ACPRawCommand(target, opts.ACPRegistryOverrides)
 		return &acpxAgent{bin: bin, target: target, rawCommand: rawCommand}, nil

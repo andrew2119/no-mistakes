@@ -17,6 +17,10 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
+# Credential pre-guard: the e2e suite starts real daemons that run real git.
+# shellcheck source=scripts/hermetic-env.sh
+source "$ROOT/scripts/hermetic-env.sh"
+
 if [[ -z "${NM_E2E_DAEMON_INVENTORY:-}" ]]; then
   base="/tmp"
   if [[ -d /private/tmp ]]; then

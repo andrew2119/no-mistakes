@@ -13,14 +13,17 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	gitpkg "github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 )
 
 func TestMain(m *testing.M) {
-	// Agent harnesses inject git config (e.g. safe.bareRepository=explicit)
-	// via GIT_CONFIG_COUNT/KEY_n/VALUE_n; tests that need it re-set it with
-	// t.Setenv (issue #362).
-	os.Unsetenv("GIT_CONFIG_COUNT")
-	os.Exit(m.Run())
+	// The hermetic environment also clears the GIT_CONFIG_COUNT/KEY_n/VALUE_n
+	// injection an agent harness uses (issue #362); tests that need
+	// safe.bareRepository=explicit re-set it with t.Setenv.
+	cleanup := testenv.MustHermetic()
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 func TestProvisionGateDoesNotStampUnsupportedHookIsolation(t *testing.T) {

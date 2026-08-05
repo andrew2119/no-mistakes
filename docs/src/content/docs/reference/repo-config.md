@@ -103,6 +103,9 @@ Arbitrary `acp:<target>` agents are opt-in and are not considered by `agent: aut
 The effective agent configuration must resolve to a runnable runner before a new validation gate starts.
 If the selected explicit agent or `auto` is unavailable, the gate fails before its first pipeline step rather than reporting partial validation as passed.
 
+This setting cannot reach a provider the machine's operator has quarantined with [`denied_agents`](/no-mistakes/reference/global-config/#denied_agents).
+That list is read only from the operator's own global config, so selecting a denied provider here refuses the run instead of launching it.
+
 You can also set an ordered fallback list:
 
 ```yaml

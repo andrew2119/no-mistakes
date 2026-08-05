@@ -48,8 +48,11 @@ install: build
 	$(INSTALL_BIN) daemon stop
 	$(INSTALL_BIN) daemon start
 
+# scripts/test.sh owns the credential pre-guard: no test process or descendant
+# may discover or request a real credential. internal/testenv is the
+# authoritative per-package contract; this target is the shared entrypoint.
 test:
-	go test -race ./...
+	@bash scripts/test.sh
 
 # End-to-end suite: drives the real no-mistakes binary against a fake
 # agent through the full push -> pipeline -> push journey for each

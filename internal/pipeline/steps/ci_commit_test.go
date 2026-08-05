@@ -336,11 +336,22 @@ func TestCIStep_CommitAndPush_GitCommandsUseStandardCredentialEnv(t *testing.T) 
 	t.Setenv("GIT_SEQUENCE_EDITOR", "vim")
 	t.Setenv("GIT_TERMINAL_PROMPT", "1")
 	t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+	// The invariant under test: no-mistakes forces the interactive knobs off
+	// but must NOT strip the operator's inherited credential helper, or a real
+	// push could no longer authenticate.
+	//
+	// The helper is declared in a test-owned global config named explicitly
+	// rather than discovered through HOME. Under the hermetic test environment
+	// (internal/testenv) GIT_CONFIG_GLOBAL is what git resolves, so a fixture
+	// that relies on HOME would silently stop being the config under test. The
+	// helper here is never executed: PATH below contains no gh.
 	home := t.TempDir()
-	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[credential \"https://github.com\"]\n\thelper = !gh auth git-credential\n"), 0o644); err != nil {
+	gitconfig := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(gitconfig, []byte("[credential \"https://github.com\"]\n\thelper = !gh auth git-credential\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
 
 	realGit, err := exec.LookPath("git")
 	if err != nil {

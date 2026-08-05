@@ -7,27 +7,19 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 )
 
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "no-mistakes-git-tests-")
-	if err != nil {
-		panic(err)
-	}
-	if err := os.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "gitconfig")); err != nil {
-		panic(err)
-	}
-	if err := os.Setenv("GIT_CONFIG_NOSYSTEM", "1"); err != nil {
-		panic(err)
-	}
-	// Agent harnesses inject git config (e.g. safe.bareRepository=explicit)
-	// via GIT_CONFIG_COUNT/KEY_n/VALUE_n; tests that need it re-set it with
-	// t.Setenv (issue #362).
-	if err := os.Unsetenv("GIT_CONFIG_COUNT"); err != nil {
-		panic(err)
-	}
+	// internal/testenv owns GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM, and the
+	// GIT_CONFIG_COUNT/KEY_n/VALUE_n harness injection (issue #362) that this
+	// TestMain used to handle itself, plus the credential boundary those
+	// settings alone never covered. Tests that need safe.bareRepository=explicit
+	// re-set it with t.Setenv.
+	cleanup := testenv.MustHermetic()
 	code := m.Run()
-	_ = os.RemoveAll(dir)
+	cleanup()
 	os.Exit(code)
 }
 

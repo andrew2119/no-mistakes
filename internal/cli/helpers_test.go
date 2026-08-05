@@ -17,6 +17,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 )
 
 func init() {
@@ -73,6 +74,9 @@ func init() {
 }
 
 func TestMain(m *testing.M) {
+	// Hermetic FIRST: the isolated NM_HOME/HOME below is about app state, not
+	// credentials. internal/testenv owns the credential boundary.
+	hermetic := testenv.MustHermetic()
 	base := os.TempDir()
 	if runtime.GOOS != "windows" {
 		base = "/tmp"
@@ -98,6 +102,7 @@ func TestMain(m *testing.M) {
 	_ = daemon.Stop(paths.WithRoot(root))
 	_ = os.RemoveAll(root)
 	_ = os.RemoveAll(home)
+	hermetic()
 	os.Exit(code)
 }
 

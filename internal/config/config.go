@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/agentpolicy"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/kunchenguid/no-mistakes/internal/winproc"
 	"gopkg.in/yaml.v3"
@@ -67,10 +68,17 @@ type GlobalConfig struct {
 	ACPRegistryOverrides map[string]string   `yaml:"acp_registry_overrides"`
 	AgentPathOverride    map[string]string   `yaml:"agent_path_override"`
 	AgentArgsOverride    map[string][]string `yaml:"agent_args_override"`
-	CITimeout            time.Duration       `yaml:"-"`
-	StepQuietWarning     time.Duration       `yaml:"-"`
-	DaemonConnectTimeout time.Duration       `yaml:"-"`
-	LogLevel             string              `yaml:"log_level"`
+	// DeniedAgents is the operator's machine-wide agent quarantine: providers
+	// that must never be selected or launched, whatever a target repository
+	// asks for. It is GLOBAL-ONLY by construction - RepoConfig deliberately has
+	// no counterpart - because the repo-config trust boundary protects the
+	// target repository's maintainer from a pushed branch, not the operator of
+	// this daemon from the target repository. See internal/agentpolicy.
+	DeniedAgents         []string      `yaml:"denied_agents"`
+	CITimeout            time.Duration `yaml:"-"`
+	StepQuietWarning     time.Duration `yaml:"-"`
+	DaemonConnectTimeout time.Duration `yaml:"-"`
+	LogLevel             string        `yaml:"log_level"`
 	// SessionReuse controls per-run agent session reuse in the review loop:
 	// one durable fixer session across review-fix turns. Review turns always
 	// run session-free so the rereview never resumes the session whose
@@ -95,6 +103,7 @@ type globalConfigRaw struct {
 	ACPRegistryOverrides map[string]string   `yaml:"acp_registry_overrides"`
 	AgentPathOverride    map[string]string   `yaml:"agent_path_override"`
 	AgentArgsOverride    map[string][]string `yaml:"agent_args_override"`
+	DeniedAgents         []string            `yaml:"denied_agents"`
 	CITimeout            string              `yaml:"ci_timeout"`
 	DaemonConnectTimeout string              `yaml:"daemon_connect_timeout"`
 	BabysitTimeout       string              `yaml:"babysit_timeout"`
@@ -379,19 +388,29 @@ type Config struct {
 	ACPRegistryOverrides map[string]string
 	AgentPathOverride    map[string]string
 	AgentArgsOverride    map[string][]string
-	CITimeout            time.Duration
-	StepQuietWarning     time.Duration
-	LogLevel             string
-	SessionReuse         bool
-	Commands             Commands
-	IgnorePatterns       []string
-	AutoFix              AutoFix
-	CI                   CI
-	Commit               Commit
-	Intent               Intent
-	Test                 Test
-	Document             Document
-	Review               Review
+	// AgentDeny is the operator's resolved agent quarantine. Merge populates it
+	// from the GLOBAL config only: a target repository can neither add a deny
+	// nor clear one, which is the whole point of the boundary. Both halves of
+	// the launch path consult it - ResolveAgent during selection and
+	// agent.NewWithOptions before adapter creation.
+	AgentDeny agentpolicy.Deny
+	// DeniedAgentsRequested records the configured agent names ResolveAgent
+	// dropped because policy denied them while an allowed candidate remained.
+	// It exists so a fallback substitution is reported rather than silent.
+	DeniedAgentsRequested []types.AgentName
+	CITimeout             time.Duration
+	StepQuietWarning      time.Duration
+	LogLevel              string
+	SessionReuse          bool
+	Commands              Commands
+	IgnorePatterns        []string
+	AutoFix               AutoFix
+	CI                    CI
+	Commit                Commit
+	Intent                Intent
+	Test                  Test
+	Document              Document
+	Review                Review
 	// DisableProjectSettings is the resolved, trusted-only opt-out (see the
 	// RepoConfig field). When true, gate agents are launched with their
 	// project-level settings/instructions suppressed; the daemon fails the run
@@ -705,6 +724,15 @@ var probeRovoDevSupport = func(ctx context.Context, bin string) (bool, error) {
 // exec.LookPath.
 func (c *Config) ResolveAgent(ctx context.Context, lookPath func(string) (string, error)) error {
 	candidates := c.configuredAgents()
+	// Operator deny runs FIRST, before any availability probe: a denied
+	// provider must be refused on policy grounds, not left to fail as
+	// "not installed" (which is both a misleading reason and a bypass the
+	// moment the provider happens to be installed).
+	candidates, denied, err := c.partitionDeniedAgents(candidates)
+	if err != nil {
+		return err
+	}
+	c.DeniedAgentsRequested = denied
 	if len(candidates) <= 1 {
 		c.Agent = firstAgent(candidates)
 		c.Agents = copyAgents(candidates)
@@ -738,6 +766,41 @@ func (c *Config) ResolveAgent(ctx context.Context, lookPath func(string) (string
 	return nil
 }
 
+// partitionDeniedAgents splits the configured candidates into the ones policy
+// allows and the ones it denies.
+//
+// It fails closed in the two cases where continuing would be a bypass:
+// a single configured agent that is denied, and a list whose every entry is
+// denied. Both return the policy refusal rather than falling through to
+// availability probing or to auto, so a denied provider can never be reached by
+// deleting the only allowed alternative.
+//
+// When at least one allowed candidate survives, the denied entries are dropped
+// and returned to the caller: substituting the next provider is the documented
+// purpose of a fallback list, but the substitution must be reported.
+func (c *Config) partitionDeniedAgents(candidates []types.AgentName) ([]types.AgentName, []types.AgentName, error) {
+	if c.AgentDeny.IsEmpty() || len(candidates) == 0 {
+		return candidates, nil, nil
+	}
+	allowed := make([]types.AgentName, 0, len(candidates))
+	var denied []types.AgentName
+	var firstRefusal error
+	for _, candidate := range candidates {
+		if err := c.AgentDeny.Check(candidate); err != nil {
+			if firstRefusal == nil {
+				firstRefusal = err
+			}
+			denied = append(denied, candidate)
+			continue
+		}
+		allowed = append(allowed, candidate)
+	}
+	if len(allowed) == 0 {
+		return nil, nil, firstRefusal
+	}
+	return allowed, denied, nil
+}
+
 func (c *Config) configuredAgents() []types.AgentName {
 	if len(c.Agents) > 0 {
 		return copyAgents(c.Agents)
@@ -750,7 +813,14 @@ func (c *Config) configuredAgents() []types.AgentName {
 
 func (c *Config) resolveAutoAgent(ctx context.Context, lookPath func(string) (string, error)) (types.AgentName, error) {
 	probed := make([]string, 0, len(nativeAgentProbeOrder)+len(types.ACPAliases())+1)
+	// A denied provider is skipped before it is probed, so auto can neither
+	// resolve to one nor reveal whether it is installed.
+	denied := 0
 	for _, name := range nativeAgentProbeOrder {
+		if c.AgentDeny.Check(name) != nil {
+			denied++
+			continue
+		}
 		bin := string(name)
 		if b, ok := defaultBinary[name]; ok {
 			bin = b
@@ -778,6 +848,10 @@ func (c *Config) resolveAutoAgent(ctx context.Context, lookPath func(string) (st
 		}
 	}
 	for _, alias := range types.ACPAliases() {
+		if c.AgentDeny.Check(alias.Name) != nil {
+			denied++
+			continue
+		}
 		available, bins, err := c.acpAvailable(alias.Name, lookPath)
 		probed = append(probed, bins...)
 		if err != nil {
@@ -786,6 +860,16 @@ func (c *Config) resolveAutoAgent(ctx context.Context, lookPath func(string) (st
 		if available {
 			return alias.Name, nil
 		}
+	}
+	if denied > 0 && len(probed) == 0 {
+		// Every provider auto knows about is quarantined. Report that, not
+		// "nothing is installed": the operator needs to see it was their own
+		// policy, and a bare availability error would be false.
+		return "", fmt.Errorf(
+			"no agent is available to auto: every supported provider is blocked by operator policy "+
+				"(denied_agents lists %s in the global no-mistakes config); allow a provider or set an "+
+				"explicit agent that is not denied",
+			strings.Join(c.AgentDeny.Entries(), ", "))
 	}
 	return "", noRunnableAgentError([]types.AgentName{types.AgentAuto}, probed)
 }
@@ -1157,6 +1241,15 @@ func LoadGlobal(path string) (*GlobalConfig, error) {
 			return nil, err
 		}
 		cfg.AgentArgsOverride = raw.AgentArgsOverride
+	}
+	if raw.DeniedAgents != nil {
+		// Validate here so an unusable quarantine fails the config load, before
+		// any run starts, rather than degrading into an empty policy that
+		// silently denies nothing.
+		if _, err := agentpolicy.NewDeny(raw.DeniedAgents); err != nil {
+			return nil, fmt.Errorf("parse global config: %w", err)
+		}
+		cfg.DeniedAgents = raw.DeniedAgents
 	}
 	timeoutValue := raw.CITimeout
 	if timeoutValue == "" {
@@ -1567,6 +1660,12 @@ func (c *Config) AutoFixLimit(step types.StepName) int {
 // ordered fallback lists, override global agent values when non-empty. Commands
 // and ignore patterns come from repo config only.
 func Merge(global *GlobalConfig, repo *RepoConfig) *Config {
+	// LoadGlobal already rejected an unusable list, so an error here can only
+	// come from a hand-built GlobalConfig. NewDeny still returns every entry
+	// that parsed, so ignoring it keeps the valid entries enforced rather than
+	// collapsing the operator's quarantine into "deny nothing".
+	deny, _ := agentpolicy.NewDeny(global.DeniedAgents)
+
 	af := autoFixDefaults()
 	applyAutoFixOverrides(&af, &global.AutoFix)
 	applyAutoFixOverrides(&af, &repo.AutoFix)
@@ -1602,19 +1701,23 @@ func Merge(global *GlobalConfig, repo *RepoConfig) *Config {
 		ACPRegistryOverrides: global.ACPRegistryOverrides,
 		AgentPathOverride:    global.AgentPathOverride,
 		AgentArgsOverride:    global.AgentArgsOverride,
-		CITimeout:            global.CITimeout,
-		StepQuietWarning:     global.StepQuietWarning,
-		LogLevel:             global.LogLevel,
-		SessionReuse:         global.SessionReuse,
-		Commands:             repo.Commands,
-		IgnorePatterns:       repo.IgnorePatterns,
-		AutoFix:              af,
-		CI:                   ci,
-		Commit:               commit,
-		Intent:               intent,
-		Test:                 test,
-		Document:             Document{Instructions: strings.TrimSpace(repo.Document.Instructions)},
-		Review:               Review{PathInstructions: resolvePathInstructions(repo.Review.PathInstructions)},
+		// Operator-only, deliberately taken from global and never from repo:
+		// the repo override below may change WHICH agent is requested, but it
+		// can never change which agents are allowed to run on this machine.
+		AgentDeny:        deny,
+		CITimeout:        global.CITimeout,
+		StepQuietWarning: global.StepQuietWarning,
+		LogLevel:         global.LogLevel,
+		SessionReuse:     global.SessionReuse,
+		Commands:         repo.Commands,
+		IgnorePatterns:   repo.IgnorePatterns,
+		AutoFix:          af,
+		CI:               ci,
+		Commit:           commit,
+		Intent:           intent,
+		Test:             test,
+		Document:         Document{Instructions: strings.TrimSpace(repo.Document.Instructions)},
+		Review:           Review{PathInstructions: resolvePathInstructions(repo.Review.PathInstructions)},
 		// repo is the EffectiveRepoConfig result, so this value is already
 		// trusted-only (EffectiveRepoConfig sourced it from the trusted copy).
 		DisableProjectSettings: repo.DisableProjectSettings,

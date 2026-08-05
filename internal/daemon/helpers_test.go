@@ -17,6 +17,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/logstore"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -74,11 +75,16 @@ func TestMain(m *testing.M) {
 	if os.Getenv("NM_HOOK_HELPER") == "1" {
 		os.Exit(0)
 	}
-	// Agent harnesses inject git config (e.g. safe.bareRepository=explicit)
-	// via GIT_CONFIG_COUNT/KEY_n/VALUE_n; tests that need it re-set it with
-	// t.Setenv (issue #362).
-	os.Unsetenv("GIT_CONFIG_COUNT")
-	os.Exit(m.Run())
+	// Every helper-process mode above returns FIRST: a re-executed test binary
+	// must keep the environment its parent handed it, not build a second one.
+	//
+	// The hermetic environment also clears the GIT_CONFIG_COUNT/KEY_n/VALUE_n
+	// injection an agent harness uses (issue #362); tests that need
+	// safe.bareRepository=explicit re-set it with t.Setenv.
+	cleanup := testenv.MustHermetic()
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 // startTestDaemon starts RunWithResources in a goroutine with a temp root.
