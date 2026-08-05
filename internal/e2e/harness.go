@@ -23,6 +23,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/e2edaemon"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
+	"github.com/kunchenguid/no-mistakes/internal/testenv"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -129,6 +130,20 @@ func NewHarness(t *testing.T, opts SetupOpts) *Harness {
 	// daemon re-execs itself, also inheriting them.
 	t.Setenv("PATH", h.BinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", h.HomeDir)
+	// This harness writes PER-TEST global git settings (see
+	// configureGitURLRewrite, which registers url.<file://...>.insteadOf with
+	// `git config --global`). internal/testenv points GIT_CONFIG_GLOBAL at one
+	// file for the whole test binary, so without this those writes would all
+	// land in that shared file and leak across tests: a stale rewrite from an
+	// earlier test would survive into a later one and point at a temp directory
+	// that has since been removed, failing its fetch. Scope the global config to
+	// this test's own HOME; the guard it carries is the same credential-refusing
+	// one, so the boundary is unchanged.
+	scopedGitConfig, err := testenv.WriteScopedGitConfig(h.HomeDir)
+	if err != nil {
+		t.Fatalf("write scoped gitconfig: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", scopedGitConfig)
 	t.Setenv("NM_HOME", h.NMHome)
 	t.Setenv("FAKEAGENT_LOG", h.AgentLog)
 	if h.Scenario != "" {

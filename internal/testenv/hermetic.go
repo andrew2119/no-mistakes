@@ -383,6 +383,35 @@ func writeScriptAt(dir, name, shBody, batBody string) (string, error) {
 	return path, nil
 }
 
+// WriteScopedGitConfig writes a guarded global gitconfig into dir and returns
+// its path, for a test harness that needs its OWN global git configuration.
+//
+// Why this exists: Hermetic points GIT_CONFIG_GLOBAL at one file for the whole
+// test binary, which is correct for the credential boundary but wrong for a
+// harness that writes per-test global settings with `git config --global`.
+// Those writes would all land in the single shared file and leak between tests -
+// the e2e harness registers `url.<file://tmp>.insteadOf` rewrites that way, and
+// a stale rewrite from an earlier test points at a temp directory that no longer
+// exists, so a later test's fetch fails.
+//
+// The returned config carries the same credential guard as the process-wide one,
+// so scoping it per test never widens the boundary: the helper still answers
+// quit=1 and never delegates.
+func WriteScopedGitConfig(dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create %s: %w", dir, err)
+	}
+	helper, err := writeCredentialHelper(dir)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "gitconfig")
+	if err := writeGitConfig(path, helper); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // PathWithoutShims is for the rare test that must observe the PATH the suite
 // was started with. It exists so such a test states that intent explicitly
 // rather than reaching for os.Getenv("PATH") and quietly losing the shims.
