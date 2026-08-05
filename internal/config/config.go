@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agentpolicy"
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/kunchenguid/no-mistakes/internal/winproc"
 	"gopkg.in/yaml.v3"
@@ -74,7 +75,12 @@ type GlobalConfig struct {
 	// no counterpart - because the repo-config trust boundary protects the
 	// target repository's maintainer from a pushed branch, not the operator of
 	// this daemon from the target repository. See internal/agentpolicy.
-	DeniedAgents         []string      `yaml:"denied_agents"`
+	DeniedAgents []string `yaml:"denied_agents"`
+	// PhaseVisibility is the operator's requirement that every phase agent run
+	// in an operator-visible pane, or the phase refuses. Like DeniedAgents it is
+	// GLOBAL-ONLY by construction: a target repository must not be able to turn
+	// the operator's visibility requirement off for its own run.
+	PhaseVisibility      PhaseVisibilityRaw
 	CITimeout            time.Duration `yaml:"-"`
 	StepQuietWarning     time.Duration `yaml:"-"`
 	DaemonConnectTimeout time.Duration `yaml:"-"`
@@ -104,6 +110,7 @@ type globalConfigRaw struct {
 	AgentPathOverride    map[string]string   `yaml:"agent_path_override"`
 	AgentArgsOverride    map[string][]string `yaml:"agent_args_override"`
 	DeniedAgents         []string            `yaml:"denied_agents"`
+	PhaseVisibility      PhaseVisibilityRaw  `yaml:"phase_visibility"`
 	CITimeout            string              `yaml:"ci_timeout"`
 	DaemonConnectTimeout string              `yaml:"daemon_connect_timeout"`
 	BabysitTimeout       string              `yaml:"babysit_timeout"`
@@ -170,6 +177,17 @@ type RepoConfig struct {
 	// registered pending or failing check. No inference from workflow files,
 	// prior history, branch names, or grace-period expiry.
 	NoCI bool `yaml:"no_ci"`
+}
+
+// PhaseVisibilityRaw is the YAML representation of the phase-visibility
+// requirement. It is accepted only from the operator's global config.
+type PhaseVisibilityRaw struct {
+	// Mode is "off" (default) or "require".
+	Mode string `yaml:"mode"`
+	// Socket is the local socket of the pane-owning companion process. It is
+	// never included in a refusal message, so a refusal cannot leak the
+	// operator's layout.
+	Socket string `yaml:"socket"`
 }
 
 // DocumentRaw is the YAML representation of document-step settings.
@@ -394,6 +412,9 @@ type Config struct {
 	// the launch path consult it - ResolveAgent during selection and
 	// agent.NewWithOptions before adapter creation.
 	AgentDeny agentpolicy.Deny
+	// PhaseVisibility is the resolved, operator-only phase-visibility policy.
+	// Merge builds it from the GLOBAL config alone.
+	PhaseVisibility pane.Policy
 	// DeniedAgentsRequested records the configured agent names ResolveAgent
 	// dropped because policy denied them while an allowed candidate remained.
 	// It exists so a fallback substitution is reported rather than silent.
@@ -1242,6 +1263,19 @@ func LoadGlobal(path string) (*GlobalConfig, error) {
 		}
 		cfg.AgentArgsOverride = raw.AgentArgsOverride
 	}
+	if raw.PhaseVisibility.Mode != "" || raw.PhaseVisibility.Socket != "" {
+		// Validate here so an unusable visibility requirement fails the config
+		// load, before any run starts, rather than at the first phase.
+		mode, err := pane.ParseMode(raw.PhaseVisibility.Mode)
+		if err != nil {
+			return nil, fmt.Errorf("parse global config: %w", err)
+		}
+		if mode == pane.ModeRequire && strings.TrimSpace(raw.PhaseVisibility.Socket) == "" {
+			return nil, fmt.Errorf("parse global config: phase_visibility.mode is %q but phase_visibility.socket is empty; "+
+				"a visible runtime must be named or no phase could ever start", pane.ModeRequire)
+		}
+		cfg.PhaseVisibility = raw.PhaseVisibility
+	}
 	if raw.DeniedAgents != nil {
 		// Validate here so an unusable quarantine fails the config load, before
 		// any run starts, rather than degrading into an empty policy that
@@ -1659,12 +1693,33 @@ func (c *Config) AutoFixLimit(step types.StepName) int {
 // Merge combines global and per-repo config. Per-repo agent values, including
 // ordered fallback lists, override global agent values when non-empty. Commands
 // and ignore patterns come from repo config only.
+// resolvePhaseVisibility builds the operator's visibility policy. An
+// unparseable mode fails CLOSED (require, with no provider), so a malformed
+// value refuses phases rather than silently reverting to headless. LoadGlobal
+// rejects such a value outright; this path only matters for a hand-built
+// GlobalConfig.
+func resolvePhaseVisibility(raw PhaseVisibilityRaw) pane.Policy {
+	mode, err := pane.ParseMode(raw.Mode)
+	if err != nil {
+		return pane.Policy{Mode: pane.ModeRequire}
+	}
+	if mode != pane.ModeRequire {
+		return pane.Policy{Mode: mode}
+	}
+	socket := strings.TrimSpace(raw.Socket)
+	if socket == "" {
+		return pane.Policy{Mode: pane.ModeRequire}
+	}
+	return pane.Policy{Mode: pane.ModeRequire, Provider: pane.NewCompanion(socket)}
+}
+
 func Merge(global *GlobalConfig, repo *RepoConfig) *Config {
 	// LoadGlobal already rejected an unusable list, so an error here can only
 	// come from a hand-built GlobalConfig. NewDeny still returns every entry
 	// that parsed, so ignoring it keeps the valid entries enforced rather than
 	// collapsing the operator's quarantine into "deny nothing".
 	deny, _ := agentpolicy.NewDeny(global.DeniedAgents)
+	visibility := resolvePhaseVisibility(global.PhaseVisibility)
 
 	af := autoFixDefaults()
 	applyAutoFixOverrides(&af, &global.AutoFix)
@@ -1704,7 +1759,10 @@ func Merge(global *GlobalConfig, repo *RepoConfig) *Config {
 		// Operator-only, deliberately taken from global and never from repo:
 		// the repo override below may change WHICH agent is requested, but it
 		// can never change which agents are allowed to run on this machine.
-		AgentDeny:        deny,
+		AgentDeny: deny,
+		// Operator-only for the same reason: a repository must not be able to
+		// turn off the operator's requirement that phases be visible.
+		PhaseVisibility:  visibility,
 		CITimeout:        global.CITimeout,
 		StepQuietWarning: global.StepQuietWarning,
 		LogLevel:         global.LogLevel,

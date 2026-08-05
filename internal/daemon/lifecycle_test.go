@@ -597,7 +597,13 @@ func TestWaitForProcessExitRetriesTransientInspectionErrors(t *testing.T) {
 		daemonProcessRunning = originalProcessRunning
 	})
 
-	waitForProcessExit(4242, 50*time.Millisecond)
+	// The budget is generous on purpose. What is under test is that a transient
+	// inspection error is retried rather than treated as "exited", which needs
+	// three polls at a 10ms interval. A tight budget instead measured whether
+	// three polls fit in the wall clock, and flaked under a loaded parallel
+	// `-race ./...` run. The generous budget costs nothing: the third poll
+	// reports the process gone and waitForProcessExit returns immediately.
+	waitForProcessExit(4242, 10*time.Second)
 
 	if checks < 3 {
 		t.Fatalf("waitForProcessExit stopped after %d checks, want at least 3", checks)

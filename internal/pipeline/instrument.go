@@ -43,6 +43,10 @@ func (a *perfRecordingAgent) SupportsSessionProvider(provider string) bool {
 }
 
 func (a *perfRecordingAgent) Run(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
+	// Identify the run and step for the adapter, so a required operator pane
+	// can be labelled with the phase it is showing.
+	opts.RunID = a.runID
+	opts.StepName = string(a.stepName)
 	attempts := 0
 	previous := opts.OnAttempt
 	opts.OnAttempt = func(attempt agent.Attempt) {

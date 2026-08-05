@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 )
 
@@ -19,6 +20,7 @@ type acpxAgent struct {
 	bin        string
 	target     string
 	rawCommand string
+	visibility pane.Policy
 }
 
 func (a *acpxAgent) Name() string { return "acp:" + a.target }
@@ -39,7 +41,7 @@ func (a *acpxAgent) runOnce(ctx context.Context, opts RunOpts) (*Result, error) 
 	cmd.Env = gitSafeEnv(opts.CWD)
 	shellenv.ConfigureShellCommand(cmd)
 
-	started, err := startNativeAgentCommand(cmd)
+	started, err := startNativeAgentCommand(ctx, cmd, a.visibility, paneRequestFor(a.Name(), opts))
 	if err != nil {
 		return nil, fmt.Errorf("acpx start: %w", err)
 	}

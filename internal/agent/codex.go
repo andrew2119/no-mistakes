@@ -14,13 +14,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 )
 
 // codexAgent spawns the codex CLI for each invocation.
 type codexAgent struct {
-	bin       string
-	extraArgs []string
+	bin        string
+	extraArgs  []string
+	visibility pane.Policy
 	// disableProjectSettings is the resolved, trusted-only opt-out. When true,
 	// buildArgs suppresses codex's project-level settings/instructions surface.
 	disableProjectSettings bool
@@ -98,7 +100,7 @@ func (a *codexAgent) runOnce(ctx context.Context, opts RunOpts) (*Result, error)
 
 	var stderrBuf []byte
 	var stderrWG sync.WaitGroup
-	started, err := startNativeAgentCommand(cmd)
+	started, err := startNativeAgentCommand(ctx, cmd, a.visibility, paneRequestFor(a.Name(), opts))
 	if err != nil {
 		return nil, fmt.Errorf("codex start: %w", err)
 	}

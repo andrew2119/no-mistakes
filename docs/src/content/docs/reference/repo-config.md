@@ -105,6 +105,7 @@ If the selected explicit agent or `auto` is unavailable, the gate fails before i
 
 This setting cannot reach a provider the machine's operator has quarantined with [`denied_agents`](/no-mistakes/reference/global-config/#denied_agents).
 That list is read only from the operator's own global config, so selecting a denied provider here refuses the run instead of launching it.
+Nor can it opt out of [`phase_visibility`](/no-mistakes/reference/global-config/#phase_visibility): when the operator requires every phase agent to run in a visible pane, an agent selected here that cannot satisfy that requirement refuses the run.
 
 You can also set an ordered fallback list:
 

@@ -131,6 +131,55 @@ Use it when a provider must be quarantined on this machine - a suspended account
 
 Entries name a provider (`codex`, `claude`, `acp:<target>`, ...). `auto` is rejected: it names no provider, so denying it would refuse every agent while reporting a confusing reason.
 
+### phase_visibility
+
+Require every phase agent to run in an operator-visible pane, or refuse the phase.
+
+|         |          |
+| ------- | -------- |
+| Type    | `object` |
+| Default | `mode: off` |
+
+```yaml
+phase_visibility:
+  mode: require
+  socket: /run/user/1000/pane-companion.sock
+```
+
+By default (`mode: off`) agents run headless as children of the daemon, which is the historical behavior.
+
+With `mode: require`, no-mistakes will not create an agent process that you cannot see.
+Ownership is split, because the daemon has no terminal of its own: it runs as a detached, machine-wide service.
+A **companion** process owns the window and reports the terminal its pane displays; no-mistakes starts the agent as its own child with that terminal as the agent's controlling terminal.
+The agent therefore has a real terminal ancestry - `isatty` is true and the process appears against that tty - while no-mistakes keeps owning and reaping the process exactly as before.
+
+The agent's own output streams are unchanged; the pane shows a mirror of them.
+
+Refusal is unconditional. If no runtime is configured, the companion is unreachable, it returns no pane, or the pane's terminal is missing, not a character device, or not a terminal, the phase refuses and names the reason. There is no headless fallback, and a pane opened for a failed attempt is closed.
+
+`socket` is required when `mode: require`; the config fails to load without it. The path never appears in a refusal message.
+
+Like [`denied_agents`](#denied_agents), this is read **only** from this file. A repository's `.no-mistakes.yaml` cannot turn it off.
+
+Agents that serve every phase from one long-lived server (`opencode`, `rovodev`) are refused under `require`: they have no per-phase process to attach a terminal to, so a single window could not honestly represent the whole run. Use a per-invocation agent - `claude`, `codex`, `pi`, `copilot`, or an `acp:` target.
+
+`mode: require` needs a controlling-terminal primitive and so is not available on Windows; a phase there refuses rather than run unseen.
+
+#### Companion protocol
+
+One JSON object per line on a local stream socket, request then response:
+
+```
+--> {"method":"open_pane","run_id":"...","phase":"review","agent":"codex","launch":1}
+<-- {"pane_id":"%3","tty":"/dev/pts/12"}
+
+--> {"method":"close_pane","pane_id":"%3"}
+<-- {}
+```
+
+Answer `{"error":"..."}` to refuse; the reason is surfaced verbatim.
+The request carries only what is needed to title a window - no prompt, diff, path, or credential.
+
 ### acpx_path
 
 Path to the user-installed `acpx` binary used for `agent: acp:<target>` and ACP aliases such as `agent: cursor`.

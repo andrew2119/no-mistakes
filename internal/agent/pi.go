@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 )
 
@@ -17,8 +18,9 @@ import (
 // stdin and emits JSONL on stdout when --mode json is set. The lifecycle is
 // codex-shaped: one process per Run, no managed server.
 type piAgent struct {
-	bin       string
-	extraArgs []string
+	bin        string
+	extraArgs  []string
+	visibility pane.Policy
 	// disableProjectSettings is the resolved, trusted-only opt-out. When true,
 	// buildArgs suppresses pi's project-level AGENTS.md/CLAUDE.md discovery.
 	disableProjectSettings bool
@@ -60,7 +62,7 @@ func (a *piAgent) runOnce(ctx context.Context, opts RunOpts) (*Result, error) {
 		return nil, fmt.Errorf("pi stdin pipe: %w", err)
 	}
 
-	started, err := startNativeAgentCommand(cmd)
+	started, err := startNativeAgentCommand(ctx, cmd, a.visibility, paneRequestFor(a.Name(), opts))
 	if err != nil {
 		return nil, fmt.Errorf("pi start: %w", err)
 	}

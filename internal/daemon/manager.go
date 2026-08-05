@@ -244,6 +244,7 @@ func newPipelineAgent(ctx context.Context, cfg *config.Config, lookPath func(str
 			ACPRegistryOverrides:   cfg.ACPRegistryOverrides,
 			DisableProjectSettings: cfg.DisableProjectSettings,
 			Deny:                   cfg.AgentDeny,
+			Visibility:             cfg.PhaseVisibility,
 		})
 		if err != nil {
 			for _, existing := range created {
@@ -865,6 +866,7 @@ func (m *RunManager) startRunWithIntentSource(ctx context.Context, repo *db.Repo
 				ACPRegistryOverrides:   cfg.ACPRegistryOverrides,
 				DisableProjectSettings: cfg.DisableProjectSettings,
 				Deny:                   cfg.AgentDeny,
+				Visibility:             cfg.PhaseVisibility,
 			})
 			if agErr != nil {
 				m.db.UpdateRunError(run.ID, fmt.Sprintf("create agent %s: %s", name, agErr))

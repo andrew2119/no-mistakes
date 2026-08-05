@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 )
 
@@ -18,8 +19,9 @@ import (
 // emitting JSONL events on stdout. The lifecycle is codex/pi-shaped: one
 // process per Run, no managed server.
 type copilotAgent struct {
-	bin       string
-	extraArgs []string
+	bin        string
+	extraArgs  []string
+	visibility pane.Policy
 }
 
 func (a *copilotAgent) Name() string { return "copilot" }
@@ -45,7 +47,7 @@ func (a *copilotAgent) runOnce(ctx context.Context, opts RunOpts) (*Result, erro
 
 	var stderrBuf []byte
 	var stderrWG sync.WaitGroup
-	started, err := startNativeAgentCommand(cmd)
+	started, err := startNativeAgentCommand(ctx, cmd, a.visibility, paneRequestFor(a.Name(), opts))
 	if err != nil {
 		return nil, fmt.Errorf("copilot start: %w", err)
 	}

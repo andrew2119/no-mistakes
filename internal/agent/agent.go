@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agentpolicy"
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -37,9 +38,15 @@ type RunOpts struct {
 	// a failed resume. Instrumentation only; adapters ignore it.
 	SessionFallback bool
 	// Purpose labels the pipeline duty this invocation serves (review,
-	// review-fix, test-evidence, ...). Instrumentation only; adapters
-	// ignore it.
+	// review-fix, test-evidence, ...). Used for instrumentation and, when
+	// phase visibility is required, to label the operator's pane.
 	Purpose string
+	// RunID and StepName identify the run and pipeline step this invocation
+	// serves. The pipeline's instrumentation decorator fills them; they label
+	// the operator's pane so a phase is identifiable on screen. Adapters use
+	// them for nothing else.
+	RunID    string
+	StepName string
 	// SessionFallbackReason is the low-cardinality reason a failed resume forced
 	// this fresh-session retry (see db.FallbackReason*). Set only when
 	// SessionFallback is true. Instrumentation only; adapters ignore it.
@@ -254,6 +261,12 @@ type Options struct {
 	// from config.Config; adapters without a verified suppression knob ignore it
 	// and are refused separately by EnsureGateNeutralized when the opt-out is on.
 	DisableProjectSettings bool
+	// Visibility is the operator's phase-visibility policy (see internal/pane).
+	// The zero value is ModeOff, which preserves the historical headless
+	// behavior. Under ModeRequire, NewWithOptions refuses before any adapter
+	// exists when the policy could never deliver a pane, and every adapter
+	// refuses its launch if a pane cannot be opened and attached.
+	Visibility pane.Policy
 	// Deny is the operator's agent quarantine (see internal/agentpolicy). It is
 	// the LAST gate before an adapter exists: config.ResolveAgent already
 	// refuses a denied provider during selection, and this second check makes
@@ -806,25 +819,65 @@ func NewWithOptions(name types.AgentName, bin string, extraArgs []string, opts O
 	if err := opts.Deny.Check(name); err != nil {
 		return nil, err
 	}
+	// Phase visibility is checked before any adapter exists too, so a run whose
+	// visible runtime is missing or unreachable is refused before the first
+	// phase rather than at it.
+	if err := opts.Visibility.EnsureUsable(); err != nil {
+		return nil, err
+	}
+	if opts.Visibility.Required() && !providerGivesEveryPhaseItsOwnProcess(name) {
+		return nil, fmt.Errorf(
+			"agent %q cannot satisfy phase_visibility %q: it serves every phase from one long-lived "+
+				"server process, so a phase cannot be given its own operator-visible pane. "+
+				"Choose a per-invocation agent (claude, codex, pi, copilot, or an acp: target), or set "+
+				"phase_visibility.mode to %q",
+			name, pane.ModeRequire, pane.ModeOff)
+	}
 	if target, ok := types.ACPTargetFor(name); ok {
 		rawCommand := types.ACPRawCommand(target, opts.ACPRegistryOverrides)
-		return &acpxAgent{bin: bin, target: target, rawCommand: rawCommand}, nil
+		return &acpxAgent{bin: bin, target: target, rawCommand: rawCommand, visibility: opts.Visibility}, nil
 	}
 	switch name {
 	case types.AgentClaude:
-		return &claudeAgent{bin: bin, extraArgs: extraArgs, disableProjectSettings: opts.DisableProjectSettings}, nil
+		return &claudeAgent{bin: bin, extraArgs: extraArgs, disableProjectSettings: opts.DisableProjectSettings, visibility: opts.Visibility}, nil
 	case types.AgentCodex:
-		return &codexAgent{bin: bin, extraArgs: extraArgs, disableProjectSettings: opts.DisableProjectSettings}, nil
+		return &codexAgent{bin: bin, extraArgs: extraArgs, disableProjectSettings: opts.DisableProjectSettings, visibility: opts.Visibility}, nil
 	case types.AgentRovoDev:
 		return &rovodevAgent{bin: bin, extraArgs: extraArgs}, nil
 	case types.AgentOpenCode:
 		return &opencodeAgent{bin: bin, extraArgs: extraArgs}, nil
 	case types.AgentPi:
-		return &piAgent{bin: bin, extraArgs: extraArgs, disableProjectSettings: opts.DisableProjectSettings}, nil
+		return &piAgent{bin: bin, extraArgs: extraArgs, disableProjectSettings: opts.DisableProjectSettings, visibility: opts.Visibility}, nil
 	case types.AgentCopilot:
-		return &copilotAgent{bin: bin, extraArgs: extraArgs}, nil
+		return &copilotAgent{bin: bin, extraArgs: extraArgs, visibility: opts.Visibility}, nil
 	default:
 		return nil, fmt.Errorf("unknown agent %q; valid options: auto, claude, codex, rovodev, opencode, pi, copilot, cursor, acp:<target> (set 'agent' in ~/.no-mistakes/config.yaml)", name)
+	}
+}
+
+// providerGivesEveryPhaseItsOwnProcess reports whether a provider launches a
+// fresh process per invocation, which is what makes a per-phase pane possible.
+//
+// claude, codex, pi, copilot, and every acp: target spawn one process per
+// invocation, so each phase - and each retry, fix round, and post-resume
+// fallback - can occupy its own pane.
+//
+// rovodev and opencode do not: they start ONE long-lived HTTP server that serves
+// every phase of the run over the wire (see managedServer). There is no
+// per-phase process to attach a terminal to, and attaching the server once
+// would show a single window labelled with whichever phase happened to start it
+// while every later phase ran unseen behind it. That is precisely the
+// "visible in name only" outcome this contract exists to prevent, so the
+// provider is refused instead.
+func providerGivesEveryPhaseItsOwnProcess(name types.AgentName) bool {
+	if _, isACP := types.ACPTargetFor(name); isACP {
+		return true
+	}
+	switch name {
+	case types.AgentClaude, types.AgentCodex, types.AgentPi, types.AgentCopilot:
+		return true
+	default:
+		return false
 	}
 }
 

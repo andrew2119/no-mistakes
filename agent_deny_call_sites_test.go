@@ -9,7 +9,11 @@ import (
 	"testing"
 )
 
-// The operator agent-deny contract has two enforcement points: config selection
+// Two operator contracts ride on agent.Options and share this guard: the agent
+// deny policy and the phase-visibility policy. Both are fail-closed only if the
+// caller actually hands them over.
+//
+// The agent-deny contract has two enforcement points: config selection
 // (config.(*Config).ResolveAgent) and adapter creation (agent.NewWithOptions).
 // The creation point is the one that guarantees "never reaches process
 // creation", and it can only fire if the caller actually hands it the policy.
@@ -33,7 +37,7 @@ var (
 	agentNewCall        = regexp.MustCompile(`\bagent\.New\(`)
 )
 
-func TestEveryProductionAgentConstructionPassesTheOperatorDenyPolicy(t *testing.T) {
+func TestEveryProductionAgentConstructionPassesTheOperatorPolicies(t *testing.T) {
 	sites := scanAgentConstructionSites(t)
 	// Guard the guard: if the scan stops finding the known launch paths, it has
 	// silently stopped protecting anything.
@@ -47,6 +51,13 @@ func TestEveryProductionAgentConstructionPassesTheOperatorDenyPolicy(t *testing.
 			t.Errorf("%s:%d builds agent.Options without the operator deny policy.\n"+
 				"Every production launch path must set Deny: <config>.AgentDeny, or a denied provider "+
 				"can be created here.\nOptions literal:\n%s",
+				site.file, site.line, site.optionsBlock)
+		}
+		if !strings.Contains(site.optionsBlock, "Visibility:") {
+			t.Errorf("%s:%d builds agent.Options without the phase-visibility policy.\n"+
+				"Every production launch path must set Visibility: <config>.PhaseVisibility, or an "+
+				"agent can be launched headless here while the operator requires a pane.\n"+
+				"Options literal:\n%s",
 				site.file, site.line, site.optionsBlock)
 		}
 	}

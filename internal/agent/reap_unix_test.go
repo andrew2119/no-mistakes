@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 )
 
@@ -33,7 +34,7 @@ func TestNativeAgentCommand_WaitDelayClosesEscapedPipeHolder(t *testing.T) {
 	shellenv.ConfigureShellCommand(cmd)
 	cmd.WaitDelay = 100 * time.Millisecond
 
-	started, err := startNativeAgentCommand(cmd)
+	started, err := startNativeAgentCommand(context.Background(), cmd, pane.Policy{}, pane.Request{})
 	if err != nil {
 		t.Fatalf("startNativeAgentCommand: %v", err)
 	}

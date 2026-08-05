@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kunchenguid/no-mistakes/internal/pane"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 )
 
@@ -26,8 +27,9 @@ const claudeScannerMaxTokenSize = 256 * 1024 * 1024
 
 // claudeAgent spawns the claude CLI for each invocation.
 type claudeAgent struct {
-	bin       string
-	extraArgs []string
+	bin        string
+	extraArgs  []string
+	visibility pane.Policy
 	// disableProjectSettings is the resolved, trusted-only opt-out. When true,
 	// buildArgs suppresses claude's project-level settings/memory surface.
 	disableProjectSettings bool
@@ -82,7 +84,7 @@ func (a *claudeAgent) runOnce(ctx context.Context, opts RunOpts) (*Result, error
 
 	var stderrBuf []byte
 	var stderrWG sync.WaitGroup
-	started, err := startNativeAgentCommand(cmd)
+	started, err := startNativeAgentCommand(ctx, cmd, a.visibility, paneRequestFor(a.Name(), opts))
 	if err != nil {
 		return nil, fmt.Errorf("claude start: %w", err)
 	}
