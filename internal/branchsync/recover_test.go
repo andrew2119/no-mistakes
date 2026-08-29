@@ -1494,6 +1494,188 @@ func (f *recoverFixture) localAnchorRef() string {
 	return "refs/no-mistakes/recover-local/" + f.run.ID
 }
 
+func prepareReturnedRebasedStaleGate(t *testing.T) (*recoverFixture, string) {
+	t.Helper()
+	f := newRebasedRecoverFixture(t, types.RunCancelled)
+	mustRun(t, f.gate, "update-ref", f.anchorRef(), f.preserved)
+	mustRun(t, f.gate, "update-ref", "refs/heads/feature/recover", f.submitted, f.preserved)
+	if recovered := f.service.Recover(f.ctx, false); !recovered.Recovered || !recovered.Changed {
+		t.Fatalf("initial rebased recovery = %#v", recovered)
+	}
+	mustWrite(t, filepath.Join(f.local, "correction.txt"), "clean local correction\n")
+	mustRun(t, f.local, "add", "correction.txt")
+	mustRun(t, f.local, "commit", "-m", "correct recovered branch")
+	return f, mustRun(t, f.local, "rev-parse", "HEAD")
+}
+
+// TestRecoverReturnedRebasedKeepLocalRefreshesStaleGateBinding reproduces the
+// post-recovery loop independently of the motivating repository. The trigger is
+// a gate branch still bound to the submitted pre-rebase head; the masking
+// condition is the already-recorded custody return; and the symptom is a fresh
+// guarded push rejecting the clean corrected local descendant as non-fast-
+// forward. The healthy path is an idempotent no-op once the binding is current.
+func TestRecoverReturnedRebasedKeepLocalRefreshesStaleGateBinding(t *testing.T) {
+	t.Parallel()
+
+	f, corrected := prepareReturnedRebasedStaleGate(t)
+
+	// First-hand commit ancestry proves the correction preserves the exact
+	// pipeline-owned rebased line; neither messages nor patch text participate.
+	if !isAncestor(f.ctx, f.local, f.preserved, corrected) {
+		t.Fatal("fixture correction does not descend from the preserved pipeline head")
+	}
+	if isAncestor(f.ctx, f.local, f.submitted, corrected) {
+		t.Fatal("fixture accidentally masks the stale binding with a fast-forward")
+	}
+	if _, err := gitpkg.Run(f.ctx, f.local, "push", f.gate, corrected+":refs/heads/feature/recover"); err == nil {
+		t.Fatal("stale gate binding unexpectedly accepted the corrected head")
+	}
+	if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.submitted {
+		t.Fatalf("failed guarded push changed gate branch to %s", got)
+	}
+
+	refreshed := f.service.Recover(f.ctx, true)
+	if !refreshed.Recovered || refreshed.Changed {
+		t.Fatalf("keep-local stale-binding refresh = %#v", refreshed)
+	}
+	if got := mustRun(t, f.local, "rev-parse", "HEAD"); got != corrected {
+		t.Fatalf("keep-local refresh moved worktree HEAD to %s", got)
+	}
+	if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != corrected {
+		t.Fatalf("gate branch = %s, want corrected local head %s", got, corrected)
+	}
+
+	again := f.service.Recover(f.ctx, true)
+	if !again.Recovered || again.Changed {
+		t.Fatalf("idempotent keep-local refresh = %#v", again)
+	}
+	if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != corrected {
+		t.Fatalf("idempotent refresh moved gate branch to %s", got)
+	}
+}
+
+func TestRecoverReturnedRebasedKeepLocalRefusesConcurrentGateDrift(t *testing.T) {
+	t.Parallel()
+
+	f, corrected := prepareReturnedRebasedStaleGate(t)
+	f.service.beforeGateReset = func() {
+		mustRun(t, f.gate, "update-ref", "refs/heads/feature/recover", f.preserved, f.submitted)
+	}
+	state := f.service.Recover(f.ctx, true)
+	if state.Recovered || state.Safety != "blocked_recover_gate_race" {
+		t.Fatalf("concurrent gate drift = %#v", state)
+	}
+	if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.preserved {
+		t.Fatalf("concurrent gate head was overwritten with %s", got)
+	}
+	if got := mustRun(t, f.local, "rev-parse", "HEAD"); got != corrected {
+		t.Fatalf("concurrent refusal moved local HEAD to %s", got)
+	}
+}
+
+func TestRecoverReturnedRebasedKeepLocalRefusesPreexistingGateDrift(t *testing.T) {
+	t.Parallel()
+
+	f, corrected := prepareReturnedRebasedStaleGate(t)
+	mustRun(t, f.gate, "update-ref", "refs/heads/feature/recover", f.base, f.submitted)
+	state := f.service.Recover(f.ctx, true)
+	if state.Recovered || state.Safety != "blocked_recover_gate_drift" {
+		t.Fatalf("preexisting gate drift = %#v", state)
+	}
+	if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.base {
+		t.Fatalf("preexisting gate head was overwritten with %s", got)
+	}
+	if got := mustRun(t, f.local, "rev-parse", "HEAD"); got != corrected {
+		t.Fatalf("gate-drift refusal moved local HEAD to %s", got)
+	}
+}
+
+func TestRecoverReturnedRebasedKeepLocalRefusesActiveRunOrBranchDrift(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active run starts", func(t *testing.T) {
+		f, _ := prepareReturnedRebasedStaleGate(t)
+		f.service.beforeGateReset = func() {
+			active, err := f.db.InsertRun(f.repo.ID, "feature/recover", mustRun(t, f.local, "rev-parse", "HEAD"), f.base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.UpdateRunStatus(active.ID, types.RunRunning); err != nil {
+				t.Fatal(err)
+			}
+		}
+		state := f.service.Recover(f.ctx, true)
+		if state.Recovered || state.Safety != "blocked_recover_assumptions_changed" {
+			t.Fatalf("active-run race = %#v", state)
+		}
+		if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.submitted {
+			t.Fatalf("active-run refusal moved gate branch to %s", got)
+		}
+	})
+	t.Run("checked-out branch changes", func(t *testing.T) {
+		f, corrected := prepareReturnedRebasedStaleGate(t)
+		f.service.beforeGateReset = func() {
+			mustRun(t, f.local, "checkout", "-b", "other-clean-branch", corrected)
+		}
+		state := f.service.Recover(f.ctx, true)
+		if state.Recovered || state.Safety != "blocked_recover_assumptions_changed" {
+			t.Fatalf("branch drift = %#v", state)
+		}
+		if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.submitted {
+			t.Fatalf("branch-drift refusal moved gate branch to %s", got)
+		}
+	})
+}
+
+func TestRecoverReturnedRebasedKeepLocalRefusesGenuineDivergence(t *testing.T) {
+	t.Parallel()
+
+	f, _ := prepareReturnedRebasedStaleGate(t)
+	mustRun(t, f.local, "reset", "--hard", f.submitted)
+	mustWrite(t, filepath.Join(f.local, "different.txt"), "genuinely divergent work\n")
+	mustRun(t, f.local, "add", "different.txt")
+	mustRun(t, f.local, "commit", "-m", "different local line")
+	diverged := mustRun(t, f.local, "rev-parse", "HEAD")
+
+	state := f.service.Recover(f.ctx, true)
+	if state.Recovered || state.Safety != "blocked_recover_returned_provenance" {
+		t.Fatalf("genuine divergence = %#v", state)
+	}
+	if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.submitted {
+		t.Fatalf("divergence refusal moved gate branch to %s", got)
+	}
+	if got := mustRun(t, f.local, "rev-parse", "HEAD"); got != diverged {
+		t.Fatalf("divergence refusal moved local HEAD to %s", got)
+	}
+}
+
+func TestRecoverReturnedRebasedKeepLocalRefusesDirtyOrMissingProvenance(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dirty worktree", func(t *testing.T) {
+		f, _ := prepareReturnedRebasedStaleGate(t)
+		mustWrite(t, filepath.Join(f.local, "correction.txt"), "dirty correction\n")
+		state := f.service.Recover(f.ctx, true)
+		if state.Recovered || state.Safety != "blocked_recover_assumptions_changed" {
+			t.Fatalf("dirty returned recovery = %#v", state)
+		}
+		if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.submitted {
+			t.Fatalf("dirty refusal moved gate branch to %s", got)
+		}
+	})
+	t.Run("missing adoption anchor", func(t *testing.T) {
+		f, _ := prepareReturnedRebasedStaleGate(t)
+		mustRun(t, f.local, "update-ref", "-d", f.localAnchorRef())
+		state := f.service.Recover(f.ctx, true)
+		if state.Recovered || state.Safety != "blocked_recover_returned_provenance" {
+			t.Fatalf("missing-provenance recovery = %#v", state)
+		}
+		if got := mustRun(t, f.gate, "rev-parse", "refs/heads/feature/recover"); got != f.submitted {
+			t.Fatalf("missing-provenance refusal moved gate branch to %s", got)
+		}
+	})
+}
+
 // TestRecoverRebasedPreservedHeadAdoptsWithoutEscalating is the regression for
 // the over-escalating custody return: a cancelled validation whose preserved
 // pipeline head is the operator's own work rebased onto a newer base loses

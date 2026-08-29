@@ -559,14 +559,22 @@ func (s *Service) Apply(ctx context.Context) State {
 // Recovery ends with a persisted custody-return stamp on the run; inspection
 // then reports custody_returned (never-pushed runs) or the ordinary
 // classification against the last push binding (pushed runs), both pointing at
-// run_pipeline as the next step. `no-mistakes rerun` remains the alternative
-// exit that resumes validating the preserved head instead of taking it back.
+// run_pipeline as the next step. A later explicit --keep-local may repair the
+// one stale-binding shape left by adopting a rebased preserved head: the clean
+// local branch descends from that exact head, both recovery anchors prove the
+// transition, and the gate branch still equals the submitted pre-rebase head.
+// That repair only CAS-moves the gate ref; every other returned-custody shape is
+// a no-op or refuses. `no-mistakes rerun` remains the alternative exit that
+// resumes validating the preserved head instead of taking it back.
 func (s *Service) Recover(ctx context.Context, keepLocal bool) State {
 	if refusal, blocked := s.gateContextRefusal(ctx); blocked {
 		return refusal
 	}
 	state, run, _ := s.inspect(ctx)
 	if run != nil && run.CustodyReturnedAt != nil {
+		if keepLocal {
+			return s.refreshReturnedGateBinding(ctx, run, state)
+		}
 		state.Recovered = true
 		state.Changed = false
 		return state
@@ -722,6 +730,123 @@ func (s *Service) Recover(ctx context.Context, keepLocal bool) State {
 		blocked.NextAction = &NextAction{Code: "inspect_and_reconcile_manually", Command: "git log --oneline --left-right HEAD..." + anchorRef}
 		return blocked
 	}
+}
+
+// refreshReturnedGateBinding repairs the narrow stale gate binding that can
+// remain after a guarded recovery adopted a rebased pipeline head. Adoption
+// deliberately moved only the operator worktree and stamped custody; if the
+// gate branch still names the submitted pre-rebase head, pushing a later local
+// descendant is non-fast-forward even though the reported next action is to run
+// the pipeline again.
+//
+// This is not a general post-custody reset. The exact run-specific anchors must
+// prove both sides of the earlier transition: recover/<run> is the verified
+// pipeline head and recover-local/<run> is the submitted head replaced during
+// adoption. Git ancestry must then prove the current clean local head descends
+// from the former. The gate may be changed only when its direct branch ref still
+// equals the latter, and update-ref carries that observed value as an atomic
+// compare-and-swap. Missing evidence, a new active run, ref drift, local drift,
+// dirtiness, and every other topology refuse without moving user work.
+func (s *Service) refreshReturnedGateBinding(ctx context.Context, run *db.Run, state State) State {
+	refuse := func(safety, message string) State {
+		return blockedPlan(state, state.State, safety, message)
+	}
+	if run == nil || run.CustodyReturnedAt == nil || !terminalRunStatus(run.Status) || run.TerminalHeadVerifiedAt == nil ||
+		run.SubmittedHeadSHA == nil || strings.TrimSpace(ptr(run.SubmittedHeadSHA)) == "" || strings.TrimSpace(run.HeadSHA) == "" ||
+		run.HeadSHA == ptr(run.SubmittedHeadSHA) || run.Branch != state.Local.Branch {
+		return refuse("blocked_recover_returned_provenance", "the returned-custody run does not carry the exact verified rebased-head provenance required to refresh the gate binding; no files or refs were changed")
+	}
+	gateDir := strings.TrimSpace(s.GateDir)
+	if gateDir == "" {
+		return refuse("blocked_recover_gate_unavailable", "the local gate is unavailable, so its branch binding cannot be refreshed; no files or refs were changed")
+	}
+	if _, err := os.Stat(gateDir); err != nil {
+		return refuse("blocked_recover_gate_unavailable", "the local gate is unavailable, so its branch binding cannot be refreshed; no files or refs were changed")
+	}
+	branchRef := "refs/heads/" + run.Branch
+	if symbolic, err := git.Run(ctx, gateDir, "symbolic-ref", "-q", branchRef); err == nil && symbolic != "" {
+		return refuse("blocked_recover_gate_unavailable", "the local gate branch is symbolic rather than an exact direct ref; no files or refs were changed")
+	}
+	gateHead, exists, err := git.ExactRefTarget(ctx, gateDir, branchRef)
+	if err != nil || !exists {
+		return refuse("blocked_recover_gate_unavailable", "the local gate branch cannot be read as an exact direct ref; no files or refs were changed")
+	}
+	// A prior successful refresh is the healthy idempotent path. A gate already
+	// at the preserved head also accepts the current descendant by fast-forward,
+	// so there is no stale non-fast-forward binding to repair.
+	if gateHead == state.Local.Head || (gateHead == run.HeadSHA && isAncestor(ctx, s.workDir(), run.HeadSHA, state.Local.Head)) {
+		state.Recovered = true
+		state.Changed = false
+		return state
+	}
+	if gateHead != ptr(run.SubmittedHeadSHA) {
+		return refuse("blocked_recover_gate_drift", "the local gate branch no longer equals the submitted head recorded by the returned-custody run; inspect the refs manually; no files or refs were changed")
+	}
+	if !state.Local.Clean || duplicateBranchCheckout(ctx, s.workDir(), run.Branch) {
+		return refuse("blocked_recover_assumptions_changed", "the invoking branch must be uniquely checked out with a clean worktree before its stale gate binding can be refreshed; no files or refs were changed")
+	}
+	if !exactCommitRef(ctx, s.workDir(), custody.RecoveryRef(run.ID), run.HeadSHA) ||
+		!exactCommitRef(ctx, gateDir, custody.RecoveryRef(run.ID), run.HeadSHA) ||
+		!exactCommitRef(ctx, s.workDir(), custody.RecoveryLocalRef(run.ID), ptr(run.SubmittedHeadSHA)) ||
+		!objectExists(ctx, s.workDir(), run.HeadSHA) || !isAncestor(ctx, s.workDir(), run.HeadSHA, state.Local.Head) {
+		return refuse("blocked_recover_returned_provenance", "the recovery anchors and commit ancestry do not prove that the current local head preserves the pipeline-owned rebased line; no files or refs were changed")
+	}
+
+	if s.beforeGateReset != nil {
+		s.beforeGateReset()
+	}
+	if !s.returnedGateRefreshAssumptionsHold(ctx, run, state) {
+		return refuse("blocked_recover_assumptions_changed", "the run, local branch, head, or worktree changed while the stale gate binding was being refreshed; no files or refs were changed")
+	}
+
+	// Stage the exact local branch through a gate-side fetch. This is not a
+	// push, so no receive hook can start a run. The temporary ref is deleted on
+	// every path after creation; the branch itself moves only via the CAS below.
+	source, err := filepath.Abs(s.workDir())
+	if err != nil {
+		return refuse("blocked_recover_assumptions_changed", "the invoking worktree path could not be resolved; no files or refs were changed")
+	}
+	stagingRef := "refs/no-mistakes/custody-return/" + run.ID
+	if _, err := git.Run(ctx, gateDir, "fetch", "--no-tags", "--no-write-fetch-head", source, "+refs/heads/"+run.Branch+":"+stagingRef); err != nil {
+		return refuse("blocked_recover_assumptions_changed", "the kept local head could not be staged into the gate; no files or refs were changed")
+	}
+	defer func() { _, _ = git.Run(ctx, gateDir, "update-ref", "-d", stagingRef) }()
+	staged, err := git.Run(ctx, gateDir, "rev-parse", stagingRef+"^{commit}")
+	if err != nil || staged != state.Local.Head || !s.returnedGateRefreshAssumptionsHold(ctx, run, state) {
+		return refuse("blocked_recover_assumptions_changed", "the run, local branch, head, or worktree changed while the stale gate binding was being refreshed; no branch ref was changed")
+	}
+	if _, err := git.Run(ctx, gateDir, "update-ref", branchRef, state.Local.Head, gateHead); err != nil {
+		return refuse("blocked_recover_gate_race", "the gate branch changed while its stale binding was being refreshed; re-run recovery after inspecting the new head; no local files or refs were changed")
+	}
+
+	fresh, _, _ := s.inspect(ctx)
+	fresh.Recovered = true
+	fresh.Changed = false // --keep-local never moves the invoking worktree.
+	return fresh
+}
+
+func (s *Service) returnedGateRefreshAssumptionsHold(ctx context.Context, run *db.Run, state State) bool {
+	branch, branchErr := git.CurrentBranch(ctx, s.workDir())
+	head, headErr := git.HeadSHA(ctx, s.workDir())
+	clean, _ := worktreeClean(ctx, s.workDir())
+	fresh, runErr := s.DB.GetRun(run.ID)
+	active, activeErr := s.DB.GetActiveRun(s.Repo.ID, run.Branch)
+	return branchErr == nil && branch == state.Local.Branch && headErr == nil && head == state.Local.Head && clean &&
+		runErr == nil && fresh != nil && fresh.CustodyReturnedAt != nil && terminalRunStatus(fresh.Status) &&
+		fresh.TerminalHeadVerifiedAt != nil && fresh.SubmittedHeadSHA != nil && ptr(fresh.SubmittedHeadSHA) == ptr(run.SubmittedHeadSHA) &&
+		fresh.HeadSHA == run.HeadSHA && fresh.Branch == run.Branch && activeErr == nil && active == nil
+}
+
+func exactCommitRef(ctx context.Context, dir, ref, want string) bool {
+	if symbolic, err := git.Run(ctx, dir, "symbolic-ref", "-q", ref); err == nil && symbolic != "" {
+		return false
+	}
+	target, exists, err := git.ExactRefTarget(ctx, dir, ref)
+	if err != nil || !exists || target != want {
+		return false
+	}
+	commit, err := git.Run(ctx, dir, "rev-parse", ref+"^{commit}")
+	return err == nil && commit == want
 }
 
 // recoverKeepLocal performs the explicit keep-local custody return: the

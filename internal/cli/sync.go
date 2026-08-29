@@ -34,7 +34,9 @@ func newSyncCmd() *cobra.Command {
 			"carry every local change. Unproven divergence refuses. A run cancelled before\n" +
 			"the pipeline changed anything releases the branch by itself (user_owned) and\n" +
 			"makes --recover a no-op. --recover --keep-local keeps the current local head\n" +
-			"instead and never touches the worktree.",
+			"instead and never touches the worktree. After a prior recovery adopted a\n" +
+			"rebased head, it can also CAS-refresh the submitted-head gate binding when\n" +
+			"exact recovery anchors and commit ancestry prove the current head preserves it.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if check && yes {
